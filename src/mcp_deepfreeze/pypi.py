@@ -87,6 +87,10 @@ def resolve(spec: LaunchSpec, workdir: Path, before: Optional[str] = None) -> Di
         cmd += ["--prerelease", str(spec.options["prerelease"])]
     index_opts = list(spec.options.get("index", []) or [])  # type: ignore[arg-type]
     for flag, val in index_opts:
+        if flag == "--find-links" and "://" not in val:
+            # an absolute path with forward slashes, which a requirements file
+            # reads back the same on Windows (backslashes would be dropped)
+            val = Path(val).expanduser().resolve().as_posix()
         cmd += [flag, val]
     if spec.options.get("no_index"):
         cmd.append("--no-index")
