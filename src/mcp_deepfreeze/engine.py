@@ -91,8 +91,18 @@ def package_map(kind: str, files: Dict[str, bytes]) -> Dict[str, str]:
 
 # ------------------------------------------------------------- the store --
 
-def store_path(kind: str, lsha: str) -> Path:
-    return data_home() / "store" / f"{kind}-{lsha[:24]}"
+def store_path(kind: str, lsha: str, scripts: bool = False) -> Path:
+    """Where one locked tree is installed. An install that ran npm install scripts
+    gets its own folder, so turning scripts on later really runs them."""
+    return data_home() / "store" / f"{kind}-{lsha[:24]}{'-scripts' if scripts else ''}"
+
+
+def rec_store_path(rec: dict) -> Path:
+    return store_path(rec["kind"], rec["lock_sha256"], uses_scripts(rec["kind"], rec.get("allow_scripts", False)))
+
+
+def uses_scripts(kind: str, allow_scripts: bool) -> bool:
+    return bool(allow_scripts) and kind == NPM
 
 
 class _InstallLock:
@@ -133,21 +143,53 @@ def read_marker(target: Path) -> Optional[dict]:
         return None
 
 
+def script_mismatch(pinned: Optional[dict], got: Optional[dict]) -> List[str]:
+    """Lines describing how install-script output differs from what the lock pins for this platform."""
+    if not pinned or not got:
+        return []
+    want = pinned.get(got["platform"])
+    if not want or want.get("sha256") == got["sha256"]:
+        return []
+    return ([f"install scripts wrote different files than the lock pins for {got['platform']}"]
+            + manifest_changes(want.get("files") or {}, got["files"]))
+
+
 def ensure_installed(kind: str, lock_dir: Path, lsha: str, spec: LaunchSpec,
-                     allow_scripts: bool = False, log=None) -> Tuple[Path, str]:
-    """Install the locked tree into the content-addressed store, once. Returns (path, tree digest)."""
-    target = store_path(kind, lsha)
+                     allow_scripts: bool = False, log=None,
+                     pinned_scripts: Optional[dict] = None) -> Tuple[Path, str, Optional[dict]]:
+    """Install the locked tree into the content-addressed store, once.
+
+    Returns (path, tree digest, script output). The script output is None
+    unless npm install scripts ran; then it is {"platform", "sha256", "files"}
+    for the files the scripts wrote. pinned_scripts is the lock's record of
+    that output by platform: when it has this platform and the scripts wrote
+    anything else (a different download, say), the install is refused.
+    """
+    scripts = uses_scripts(kind, allow_scripts)
+    target = store_path(kind, lsha, scripts)
     with _InstallLock(target.with_name(target.name + ".lock")):
         marker = read_marker(target)
         if marker and marker.get("lock_sha256") == lsha:
-            return target, marker["tree_sha256"]
+            got = marker.get("scripts")
+            bad = script_mismatch(pinned_scripts, got)
+            if bad:
+                raise FreezeError("\n".join(bad) + f"\nThe installed copy is {target}. Delete it to install "
+                                  "again, or run `restore` and `lock --allow-scripts` if the new files are expected.")
+            return target, marker["tree_sha256"], got
         if target.exists():
             shutil.rmtree(target)
         if log:
             log(f"installing the locked copy into {target}")
+        got = None
         try:
             if kind == NPM:
-                npm.install(lock_dir, target, allow_scripts=allow_scripts)
+                changes = npm.install(lock_dir, target, allow_scripts=scripts)
+                if changes is not None:
+                    got = {"platform": npm.script_platform(), "sha256": manifest_digest(changes), "files": changes}
+                    bad = script_mismatch(pinned_scripts, got)
+                    if bad:
+                        raise FreezeError("\n".join(bad) + "\nRefusing to use it; nothing was installed. "
+                                          "If the new files are expected, run `restore` and `lock --allow-scripts` to pin them.")
             else:
                 pypi.install(lock_dir, target, spec_python=spec.options.get("python"))  # type: ignore[arg-type]
         except BaseException:
@@ -157,10 +199,10 @@ def ensure_installed(kind: str, lock_dir: Path, lsha: str, spec: LaunchSpec,
         tsha = manifest_digest(manifest)
         (target / ".deepfreeze.json").write_text(json.dumps({
             "lock_sha256": lsha, "tree_sha256": tsha, "installed_at": iso(utc_now()),
-            "allow_scripts": allow_scripts, "generator": f"mcp-deepfreeze {__version__}",
-            "files": manifest,
+            "allow_scripts": scripts, "generator": f"mcp-deepfreeze {__version__}",
+            "scripts": got, "files": manifest,
         }, indent=1) + "\n", encoding="utf-8")
-        return target, tsha
+        return target, tsha, got
 
 
 def entry_command(kind: str, spec: LaunchSpec, target: Path, lock_files: Dict[str, bytes],
@@ -259,12 +301,85 @@ def _run_mode_command(index: LockIndex, name: str, portable: bool = False) -> Tu
 
 # ------------------------------------------------------------------ lock --
 
+def _with_platform(pinned: Optional[dict], got: dict) -> dict:
+    out = dict(pinned or {})
+    out[got["platform"]] = {"sha256": got["sha256"], "files": got["files"]}
+    return dict(sorted(out.items()))
+
+
+def _script_notes(got: dict) -> List[str]:
+    n = len(got["files"])
+    if not n:
+        return [f"install scripts ran and changed no files in the installed copy ({got['platform']})"]
+    return [f"install scripts wrote {n} file{'s' if n != 1 else ''}; their hashes are now in the lock "
+            f"for {got['platform']}",
+            "files a script or the server saves outside the installed copy (a browser in your home "
+            "folder, say) are not covered"]
+
+
+def original_entry(rec: dict, entry: ServerEntry) -> ServerEntry:
+    """The npx/uvx entry the lock replaced, with the server arguments as they are now."""
+    ocmd, oargs = rec["original"]["command"], list(rec["original"]["args"])
+    spec = parse(ocmd, oargs)
+    tail = entry.args[len(rec["frozen"]["prefix"]):]
+    return ServerEntry(entry.name, ocmd, oargs[: len(oargs) - len(spec.args)] + list(tail), entry.env, entry.raw)
+
+
+def _lock_frozen(cfg: ClientConfig, index: LockIndex, entry: ServerEntry, old: dict, opts: Options) -> Outcome:
+    """`lock` on a server that is already frozen.
+
+    Usually nothing to do. Three cases install from the existing lock files,
+    without resolving anything new: --allow-scripts was asked for and the
+    lock has scripts off; the direct-mode copy is missing from this machine;
+    or the scripts' output isn't pinned yet for this machine's platform
+    (a teammate's first `lock` after cloning a project that commits its lock).
+    """
+    name = entry.name
+    unchanged = Outcome(name, "unchanged", "already frozen; use `update` to move it forward")
+    kind = old.get("kind")
+    if kind not in (NPM, PYTHON):
+        return unchanged
+    turn_on = opts.allow_scripts and not old.get("allow_scripts") and kind == NPM
+    missing = old.get("mode", "direct") == "direct" and read_marker(rec_store_path(old)) is None
+    if turn_on or missing:
+        if opts.dry_run:
+            return Outcome(name, "would-lock", "would install it again from the lock"
+                           + (" with install scripts" if turn_on else ""))
+        sdir = index.server_dir(name)
+        files = read_lock_files(sdir, old["lock_files"])
+        if lock_digest(files) != old["lock_sha256"]:
+            raise FreezeError(f"the lock files in {sdir} were changed after locking")
+        lopts = Options(**{**opts.__dict__, "mode": old.get("mode", "direct"),
+                           "portable": old.get("portable", False),
+                           "allow_scripts": bool(turn_on or old.get("allow_scripts")),
+                           "cooldown": old.get("cooldown"), "as_of": old.get("as_of")})
+        out = lock_server(cfg, index, original_entry(old, entry), lopts, files=files)
+        out.message = ("install scripts turned on; " if turn_on else "installed again from the lock; ") + out.message
+        return out
+    if not old.get("allow_scripts") or kind != NPM or opts.dry_run:
+        return unchanged
+    plat = npm.script_platform()
+    if plat in (old.get("script_outputs") or {}):
+        return unchanged
+    sdir = index.server_dir(name)
+    files = read_lock_files(sdir, old["lock_files"])
+    lsha = lock_digest(files)
+    if lsha != old["lock_sha256"]:
+        raise FreezeError(f"the lock files in {sdir} were changed after locking")
+    spec = parse(old["original"]["command"], old["original"]["args"])
+    _, _, got = ensure_installed(NPM, sdir, lsha, spec, True, opts.log, old.get("script_outputs"))
+    if got is None:
+        return unchanged
+    old["script_outputs"] = _with_platform(old.get("script_outputs"), got)
+    return Outcome(name, "pinned", f"pinned what its install scripts wrote on {plat}", _script_notes(got)[:1])
+
+
 def lock_server(cfg: ClientConfig, index: LockIndex, entry: ServerEntry, opts: Options,
                 files: Optional[Dict[str, bytes]] = None) -> Outcome:
     spec = parse(entry.command, entry.args, entry.raw)
     old = index.servers.get(entry.name)
     if files is None and old and matches_frozen(old, entry):
-        return Outcome(entry.name, "unchanged", "already frozen; use `update` to move it forward")
+        return _lock_frozen(cfg, index, entry, old, opts)
     if spec.kind == FROZEN:
         return Outcome(entry.name, "unchanged", "already frozen; use `update` to move it forward")
     if spec.kind == "docker" and spec.pinned:
@@ -308,20 +423,27 @@ def lock_server(cfg: ClientConfig, index: LockIndex, entry: ServerEntry, opts: O
     if opts.dry_run:
         return Outcome(entry.name, "would-lock", summary)
     sdir = index.server_dir(entry.name)
+    # what the scripts wrote is pinned per lock: keep earlier platforms only for the same lock
+    pinned = (old or {}).get("script_outputs") if (old or {}).get("lock_sha256") == lsha else None
     _write_lock_files(sdir, files)
-    target, tsha = ensure_installed(kind, sdir, lsha, spec, opts.allow_scripts, log)
+    target, tsha, got = ensure_installed(kind, sdir, lsha, spec, opts.allow_scripts, log, pinned)
     command, prefix, prog = entry_command(kind, spec, target, files, entry.command)
     details = []
     scripts = npm.install_scripts(files) if kind == NPM else []
     if scripts and not opts.allow_scripts:
-        details.append("install scripts were skipped for: " + ", ".join(scripts)
-                       + " (relock with --allow-scripts if the server needs them)")
+        details.append("install scripts were skipped for: " + ", ".join(scripts) + ". If the server needs "
+                       "them (a native module or a downloaded binary), lock again with --allow-scripts"
+                       + ("" if opts.test else "; --test shows whether it starts without them"))
     rec.update({
         "package": root, "version": version, "program": prog,
         "lock_files": sorted(files), "lock_sha256": lsha, "packages": len(pkgs),
-        "allow_scripts": opts.allow_scripts, "install_scripts": scripts,
+        "allow_scripts": uses_scripts(kind, opts.allow_scripts), "install_scripts": scripts,
         "launch": {"command": command, "prefix": prefix},
     })
+    rec.pop("script_outputs", None)
+    if got is not None:
+        rec["script_outputs"] = _with_platform(pinned, got)
+        details.extend(_script_notes(got))
     server_args = list(spec.args)
     if opts.mode == "run":
         rcmd, rargs = _run_mode_command(index, entry.name, opts.portable)
@@ -377,8 +499,15 @@ def verify_server(cfg: ClientConfig, index: LockIndex, name: str, deep: bool = T
             problems.append(f"the lock files in {sdir} were changed after locking")
     except FreezeError as e:
         problems.append(str(e))
-    target = store_path(kind, rec["lock_sha256"])
+    target = rec_store_path(rec)
     marker = read_marker(target)
+    notes: List[str] = []
+    if marker is not None and marker.get("scripts"):
+        got = marker["scripts"]
+        problems.extend(script_mismatch(rec.get("script_outputs"), got))
+        if got["platform"] not in (rec.get("script_outputs") or {}):
+            notes.append(f"what its install scripts wrote on {got['platform']} isn't pinned in the lock yet; "
+                         "run `mcp-deepfreeze lock` to pin it")
     if rec.get("mode") == "run":
         if marker is None:
             return Outcome(name, "problem" if problems else "ok",
@@ -398,8 +527,9 @@ def verify_server(cfg: ClientConfig, index: LockIndex, name: str, deep: bool = T
             if marker.get("tree_sha256") == expected and isinstance(marker.get("files"), dict):
                 problems.extend(manifest_changes(marker["files"], now))
     if problems:
-        return Outcome(name, "problem", problems[0], problems[1:])
-    return Outcome(name, "ok", f"{rec.get('package')}@{rec.get('version')}, {rec.get('packages')} packages, unchanged")
+        return Outcome(name, "problem", problems[0], problems[1:] + notes)
+    return Outcome(name, "ok", f"{rec.get('package')}@{rec.get('version')}, {rec.get('packages')} packages, unchanged",
+                   notes)
 
 
 # ---------------------------------------------------------------- update --
@@ -430,8 +560,7 @@ def update_server(cfg: ClientConfig, index: LockIndex, name: str, opts: Options,
     entry = cfg.get(name)
     if rec is None or entry is None:
         return Outcome(name, "skipped", "not frozen yet; use `lock` first")
-    original = ServerEntry(name, rec["original"]["command"], list(rec["original"]["args"]), entry.env, entry.raw)
-    spec = parse(original.command, original.args)
+    spec = parse(rec["original"]["command"], list(rec["original"]["args"]))
     if opts.cooldown is None:
         opts = Options(**{**opts.__dict__, "cooldown": rec.get("cooldown")})
     if rec["kind"] == DOCKER:
@@ -454,10 +583,7 @@ def update_server(cfg: ClientConfig, index: LockIndex, name: str, opts: Options,
     if not apply:
         return Outcome(name, "would-update", msg, details)
     # keep the server arguments the person may have edited since locking
-    current_tail = entry.args[len(rec["frozen"]["prefix"]):]
-    relock_entry = ServerEntry(name, original.command,
-                               original.args[: len(original.args) - len(spec.args)] + current_tail,
-                               entry.env, entry.raw)
+    relock_entry = original_entry(rec, entry)
     lopts = Options(**{**opts.__dict__, "mode": rec.get("mode", "direct"),
                        "allow_scripts": rec.get("allow_scripts", False),
                        "portable": rec.get("portable", False)})
@@ -515,7 +641,11 @@ def run_locked(index_path: Path, name: str, server_args: List[str], check: bool 
         raise FreezeError(f"the lock files in {sdir} don't match {index_path.name}; refusing to start")
     spec = parse(rec["original"]["command"], rec["original"]["args"])
     log = lambda m: print(f"mcp-deepfreeze: {m}", file=sys.stderr)  # noqa: E731
-    target, tsha = ensure_installed(rec["kind"], sdir, lsha, spec, rec.get("allow_scripts", False), log)
+    target, tsha, got = ensure_installed(rec["kind"], sdir, lsha, spec, rec.get("allow_scripts", False), log,
+                                         rec.get("script_outputs"))
+    if got is not None and got["platform"] not in (rec.get("script_outputs") or {}):
+        log(f"what the install scripts wrote on {got['platform']} isn't pinned in {index_path.name} yet; "
+            "run `mcp-deepfreeze lock` to pin it")
     if check and tree_digest(target) != tsha:
         raise FreezeError(f"files in {target} changed after install; refusing to start. "
                           f"Delete that folder to reinstall it from the lock.")
@@ -555,7 +685,7 @@ def gc(indexes: List[LockIndex], apply: bool) -> List[Path]:
     for ix in indexes:
         for rec in ix.servers.values():
             if rec.get("lock_sha256"):
-                keep.add(store_path(rec["kind"], rec["lock_sha256"]).name)
+                keep.add(rec_store_path(rec).name)
     root = data_home() / "store"
     unused = [p for p in sorted(root.iterdir()) if p.is_dir() and p.name not in keep] if root.is_dir() else []
     if apply:

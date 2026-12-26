@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .launch import LaunchSpec, split_npm_spec
-from .util import FreezeError, IS_WINDOWS, run, slug
+from .util import FreezeError, IS_WINDOWS, run, slug, tree_manifest
 
 LOCK_FILES = ("package.json", "package-lock.json")
 
@@ -52,15 +52,55 @@ def resolve(spec: LaunchSpec, name: str, workdir: Path, before: Optional[str] = 
     return files
 
 
-def install(lock_dir: Path, target: Path, allow_scripts: bool = False) -> None:
+def install(lock_dir: Path, target: Path, allow_scripts: bool = False) -> Optional[Dict[str, str]]:
+    """Install the locked tree. With scripts allowed, return what the scripts wrote.
+
+    The tree is always installed with scripts off first, so every file then
+    comes from a tarball whose sha512 the lock holds. Install scripts run
+    after that (`npm rebuild`), and whatever they add, change or delete under
+    the install is returned as {relative path: hash or 'deleted'}: these are
+    the files nothing in package-lock.json pins, such as a native binary a
+    postinstall script downloads.
+    """
     lock_dir, target = Path(lock_dir).resolve(), Path(target).resolve()
     target.mkdir(parents=True, exist_ok=True)
     for f in LOCK_FILES:
         (target / f).write_bytes((lock_dir / f).read_bytes())
-    cmd = [_npm(), "ci", "--no-audit", "--no-fund", "--loglevel=error"]
+    run([_npm(), "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--loglevel=error"],
+        cwd=target, what="install the locked tree")
     if not allow_scripts:
-        cmd.append("--ignore-scripts")
-    run(cmd, cwd=target, what="install the locked tree")
+        return None
+    before = tree_manifest(target)
+    run([_npm(), "rebuild", "--no-audit", "--no-fund", "--loglevel=error"],
+        cwd=target, what="run the install scripts of the locked tree")
+    after = tree_manifest(target)
+    return script_changes(before, after)
+
+
+def script_changes(before: Dict[str, str], after: Dict[str, str]) -> Dict[str, str]:
+    """Files the install scripts added or changed (with their hash), or deleted."""
+    out = {k: v for k, v in after.items() if before.get(k) != v}
+    out.update({k: "deleted" for k in before if k not in after})
+    return dict(sorted(out.items()))
+
+
+_PLATFORM_JS = (
+    "const r=process.platform==='linux'&&process.report?process.report.getReport():null;"
+    "const musl=!!r&&!(r.header&&r.header.glibcVersionRuntime);"
+    "console.log(process.platform+'-'+process.arch+'-node-abi'+process.versions.modules+(musl?'-musl':''))"
+)
+
+
+def script_platform() -> str:
+    """What install-script output depends on: OS, CPU, Node's module ABI and, on Linux, the C library.
+
+    Two machines with the same value should get the same files from a script
+    that downloads a prebuilt binary.
+    """
+    out = run(["node", "-e", _PLATFORM_JS], what="read the Node.js platform").stdout.strip()
+    if not out or " " in out:
+        raise FreezeError(f"Couldn't read the Node.js platform (got '{out}')")
+    return out.splitlines()[-1]
 
 
 def packages(files: Dict[str, bytes]) -> Dict[str, str]:

@@ -62,7 +62,9 @@ For every server in a client config, mcp-deepfreeze:
 2. **Installs that exact tree** into its own folder: `npm ci` for npm, which
    refuses any tarball whose hash differs, and a private virtual environment
    with `uv pip install --require-hashes` for Python, without uv's cache.
-   npm install scripts are off unless you allow them.
+   npm install scripts are off unless you allow them, and when you do, the
+   files they write (a downloaded native binary, say) are hashed into the
+   lock too.
 3. **Points the config at the installed copy**, so the client starts it
    directly: no resolving, no downloading, and a faster start (the memory
    server above starts in 0.3s against about 1.5s through a warm `npx`).
@@ -125,8 +127,9 @@ The config is backed up to `<name>.before-deepfreeze` before each change.
   and pulled within days.
 - `--as-of 2025-01-20` locks the tree as it was on that date. Use it to revive
   an old pin that newer dependencies broke, as with `mcp-server-git` above.
-- `--allow-scripts` lets npm install scripts run. They're off by default;
-  `lock` names the packages that wanted one, in case a server needs it.
+- `--allow-scripts` lets npm install scripts run and pins what they write.
+  They're off by default; `lock` names the packages that wanted one, in case
+  a server needs it. See [Install scripts and downloaded binaries](#install-scripts-and-downloaded-binaries).
 - `--dry-run` resolves and reports without installing or changing anything.
 
 ## Where things go
@@ -170,6 +173,53 @@ it. Everyone on the team then runs the same tree, installed on their machine
 the first time the server starts. It needs `mcp-deepfreeze` on the PATH, and
 a client that starts project servers in the project folder; otherwise set
 `MCP_DEEPFREEZE_ROOT` to the project folder.
+
+## Install scripts and downloaded binaries
+
+Some packages run a script when they're installed, usually to fetch or build
+a native binary. `package-lock.json` hashes every package tarball, but not
+what those scripts produce, so a script that downloads a release asset can
+bring a different file on the next install while the lock stays the same.
+
+mcp-deepfreeze handles this in two steps:
+
+- **Off by default.** The tree is installed with scripts off, and `lock`
+  names the packages that have one. A server that needs it won't start; for
+  example `mcp-server-sqlite-npx` needs `sqlite3`'s script to fetch
+  `node_sqlite3.node`. `lock --test` shows this before you restart the client.
+- **On, and pinned.** `lock --allow-scripts` installs the tree with scripts
+  off first, so every file comes from a hashed tarball, then runs the
+  scripts (`npm rebuild`) and hashes every file they add, change or delete.
+  Those hashes go into the lock, under the platform they were made on
+  (OS, CPU, Node's module ABI and, on Linux, glibc or musl), because a
+  prebuilt binary is different on each:
+
+  ```json
+  "script_outputs": {
+    "linux-x64-node-abi127": {
+      "sha256": "f04f8170…",
+      "files": { "node_modules/sqlite3/build/Release/node_sqlite3.node": "Fx:c9bd0419…" }
+    }
+  }
+  ```
+
+  Any later install of that lock on the same platform (a teammate in
+  portable run mode, a wiped store, `lock` putting back a missing copy) must
+  produce the same files, or it's refused and nothing is installed. `verify`
+  reports a copy whose scripts wrote something else.
+
+Running `lock --allow-scripts` on a server that's already frozen turns
+scripts on and installs again from the same lock, without resolving anything
+new. On a platform the lock has no entry for yet, the server still starts,
+with a warning, and `verify` says so; running `lock` there adds that
+platform's entry, which you then commit. `update --apply` pins the new
+script output along with the new tree.
+
+What this can't cover: files a script saves outside the installed copy
+(puppeteer's script, for one, puts Chrome in `~/.cache/puppeteer`), and
+anything the server itself downloads while it runs. Those are out of reach of
+any lock file; if a server does that, point its cache at a folder you
+control, or run it in a container pinned by digest.
 
 ## In CI
 
@@ -257,6 +307,15 @@ changed package is a code risk. They work well together.
   store can also rewrite the install record next to it. `verify` in direct
   mode compares against hashes kept with your config instead.
 - Packages installed from git are pinned to a commit, not hashed.
+- **Downloads outside the installed copy aren't locked.** That covers files
+  an install script writes elsewhere and files a server fetches while it
+  runs. See [Install scripts and downloaded binaries](#install-scripts-and-downloaded-binaries).
+- **Builds from source may not repeat byte for byte.** An install script
+  that compiles (`node-gyp`) instead of downloading a prebuilt binary can
+  give a different file each time, which a pinned lock then refuses. If
+  that's expected, `restore` and `lock --allow-scripts` pin the new files. Python packages that ship only a
+  source archive are built on install too: the archive is hashed, the build
+  isn't.
 - Docker images from registries that need a login are pinned through the
   `docker` CLI, if it's installed.
 - Remote (HTTP) servers and servers that run local code (`node server.js`,

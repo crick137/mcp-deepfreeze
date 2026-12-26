@@ -19,7 +19,7 @@ from .util import FreezeError, IS_WINDOWS
 
 MARK = {"locked": "[locked]", "would-lock": "[would lock]", "unchanged": "[unchanged]", "skipped": "[skipped]",
         "error": "[ERROR]", "ok": "[ok]", "problem": "[PROBLEM]", "would-update": "[update available]",
-        "restored": "[restored]"}
+        "restored": "[restored]", "pinned": "[pinned]"}
 
 
 def _say(msg: str = "") -> None:
