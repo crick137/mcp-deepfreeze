@@ -223,8 +223,8 @@ Locked, installed and started with `--test` on 26 December 2026, on Linux:
 The test suite runs offline against a small local npm registry and a folder
 of hand-built wheels. It covers locking, updates, restoring, run mode, a
 swapped package file with the same version (refused at install), and edited
-installed files (caught by `verify`). It has been run on Linux with Python 3.9
-and 3.13; the GitHub workflow also runs it on macOS and Windows.
+installed files (caught by `verify`). It passes on Linux, macOS and Windows
+with Python 3.9 and 3.13.
 
 ## Compared with
 
