@@ -4,7 +4,7 @@ Lock every dependency your local MCP servers run, so `npx`, `uvx` and `docker`
 can't quietly pull new code each time a server starts.
 
 ```
-$ mcp-deepfreeze lock claude_desktop_config.json --test
+$ mcp-deepfreeze lock claude_desktop_config.json
 [locked]           memory: @modelcontextprotocol/server-memory@1.0.0 with 96 packages locked
                      test: started memory-server 1.0.0 in 0.3s, 9 tools (create_entities, ...)
 [locked]           time: mcp-server-time@2026.12.25 with 33 packages locked
@@ -33,11 +33,11 @@ whatever access the server has.
   cryptography and JWT libraries. 23 of the 35 servers they reviewed installed
   this way. ([Help Net Security](https://www.helpnetsecurity.com/2026/11/13/corelight-mcp-server-supply-chain/),
   [CSA research note](https://labs.cloudsecurityalliance.org/wp-content/uploads/2026/11/CSA_research_note_mcp_server_dependency_drift_20261115-csa-styled.pdf))
-- It also breaks things. While testing this tool on 26 December 2026,
-  `uvx mcp-server-git@2025.1.14` and `uvx mcp-server-sqlite` (both official
-  reference servers) crashed at start: a new MCP SDK release from 23 December
-  had removed functions they use, and the floating tree picked it up. Locking
-  the tree as it was when each server came out (`--as-of`) made both start
+- It also breaks things. `uvx mcp-server-git@2025.1.14` and
+  `uvx mcp-server-sqlite` (both official reference servers) crash at start:
+  MCP SDK 2.0.0, released on 28 July 2026, removed functions they use, and the
+  floating tree picks it up even though the server's own version is pinned.
+  Locking the tree as it was before that date (`--as-of`) makes both start
   again.
 - `uvx` also trusts its own cache. While testing, a file edited inside one
   uv-installed environment showed up in the next fresh `uvx` install of the
@@ -65,13 +65,18 @@ For every server in a client config, mcp-deepfreeze:
    npm install scripts are off unless you allow them, and when you do, the
    files they write (a downloaded native binary, say) are hashed into the
    lock too.
-3. **Points the config at the installed copy**, so the client starts it
+3. **Starts that copy once** and lists its tools before it touches your
+   config. A lock can freeze a broken tree just as firmly as a working one, so
+   a server that crashes is not locked: its config entry and any earlier lock
+   stay as they were, and you see the error. See [The start test](#the-start-test).
+4. **Points the config at the installed copy**, so the client starts it
    directly: no resolving, no downloading, and a faster start (the memory
    server above starts in 0.3s against about 1.5s through a warm `npx`).
-4. **Checks later that nothing moved**: `verify` re-hashes the lock files and
+5. **Checks later that nothing moved**: `verify` re-hashes the lock files and
    every installed file, and notices when the app or a person put `npx` back.
-5. **Moves forward only when you say so**: `update` shows exactly which
-   packages a fresh resolve would change, and `--apply` takes it.
+6. **Moves forward only when you say so**: `update` shows exactly which
+   packages a fresh resolve would change, and `--apply` takes it, unless the
+   new copy doesn't start.
 
 It works with npx, `npm exec`, `pnpm dlx`, `yarn dlx`, bunx, uvx,
 `uv tool run`, `pipx run`, and `docker run` / `podman run`. It has no
@@ -97,7 +102,7 @@ Python servers needs [uv](https://docs.astral.sh/uv/).
 
 ```sh
 mcp-deepfreeze scan                     # find MCP configs on this computer and what floats in them
-mcp-deepfreeze lock path/to/config.json --test
+mcp-deepfreeze lock path/to/config.json
 mcp-deepfreeze verify path/to/config.json
 ```
 
@@ -109,9 +114,9 @@ or the only config found.
 |---|---|
 | `scan` | Lists the MCP configs on this computer and each server's state. |
 | `status [config]` | Shows each server as frozen, floating, drifted, pinned, local or remote. `--strict` exits 1 if any server floats or drifted. |
-| `lock [config]` | Resolves, hash-locks and installs each server, and rewrites the config to start the installed copy. `-s NAME` limits it to some servers. |
+| `lock [config]` | Resolves, hash-locks and installs each server, checks that it starts, and rewrites the config to start the installed copy. Exits 1 if a server wasn't locked. `-s NAME` limits it to some servers. |
 | `verify [config]` | Exits 1 if a lock file, an installed file or the config changed since locking, and names the changed files. |
-| `update [config]` | Shows what a fresh resolve would change. `--apply` moves the lock and the install forward. |
+| `update [config]` | Shows what a fresh resolve would change. `--apply` moves the lock and the install forward, and keeps the old ones if the new copy doesn't start. |
 | `restore [config]` | Puts the original `npx`/`uvx`/`docker` commands back, keeping server arguments you edited since. |
 | `test [config]` | Starts each server once, runs the MCP handshake and lists its tools. |
 | `gc` | Lists installed copies that no config uses any more; `--apply` deletes them. |
@@ -120,8 +125,8 @@ The config is backed up to `<name>.before-deepfreeze` before each change.
 
 ### Useful options for `lock`
 
-- `--test` starts each frozen server once and lists its tools, so you know it
-  works before you restart the client.
+- `--no-test` locks without starting anything. See [The start test](#the-start-test).
+- `--timeout 120` waits longer than 60 seconds for a server's first answer.
 - `--cooldown 7d` ignores package versions published in the last 7 days
   (`npm --before`, `uv --exclude-newer`). Many malicious releases are found
   and pulled within days.
@@ -131,6 +136,26 @@ The config is backed up to `<name>.before-deepfreeze` before each change.
   They're off by default; `lock` names the packages that wanted one, in case
   a server needs it. See [Install scripts and downloaded binaries](#install-scripts-and-downloaded-binaries).
 - `--dry-run` resolves and reports without installing or changing anything.
+
+### The start test
+
+`lock` and `update --apply` start each new copy once, run the MCP handshake
+and list its tools. Nothing is asked of the server beyond that, and it's the
+same start your client would do.
+
+| What happens | Result |
+|---|---|
+| It answers | Locked. |
+| It exits or returns an error | **Not locked.** The config and any earlier lock stay as they were, and the exit code is 1. |
+| It's still running but hasn't answered in time (waiting for a sign-in, say) | Locked, marked "not confirmed". |
+| It fails, but uses `${input:key}`, `${workspaceFolder}` or an `envFile` that only the client fills in | Locked, marked "not confirmed". |
+
+If a server isn't locked, the message says what to try: `--as-of` when a newer
+dependency broke it, `--allow-scripts` when it needs an install script, or
+`-s NAME --no-test` when it needs something that isn't in the config, such as a
+key you set elsewhere. Keys in the entry's `env` are passed to the test, and so
+is your shell's environment. Some servers open a browser to sign in when they
+start; use `--no-test` if you don't want that while locking.
 
 ## Where things go
 
@@ -186,7 +211,8 @@ mcp-deepfreeze handles this in two steps:
 - **Off by default.** The tree is installed with scripts off, and `lock`
   names the packages that have one. A server that needs it won't start; for
   example `mcp-server-sqlite-npx` needs `sqlite3`'s script to fetch
-  `node_sqlite3.node`. `lock --test` shows this before you restart the client.
+  `node_sqlite3.node`. The start test catches this, and `lock` leaves that
+  server alone until you add `--allow-scripts`.
 - **On, and pinned.** `lock --allow-scripts` installs the tree with scripts
   off first, so every file comes from a hashed tarball, then runs the
   scripts (`npm rebuild`) and hashes every file they add, change or delete.
@@ -250,7 +276,7 @@ entries to paste in by hand instead.
 
 ## Tested with real servers
 
-Locked, installed and started with `--test` on 26 December 2026, on Linux:
+Locked, installed and started on 26 December 2026, on Linux:
 
 | Server | How it's started | Packages locked | Result |
 |---|---|---|---|
@@ -265,13 +291,13 @@ Locked, installed and started with `--test` on 26 December 2026, on Linux:
 | mcp-server-fetch | `uvx` | 48 | starts, 1 tool |
 | markitdown-mcp | `uvx` | 81 | starts, 1 tool |
 | serena (from git) | `uvx --from git+…` | 87 + 1 pinned commit | starts, 3 tools |
-| mcp-server-git 2025.1.14 | `uvx …@2025.1.14` | 34 | crashes today, as through `uvx`; with `--as-of 2025-01-20`, 24 packages, starts, 11 tools |
-| mcp-server-sqlite | `uvx` | 40 | crashes today, as through `uvx`; with `--as-of 2025-05-01`, 28 packages, starts, 6 tools |
+| mcp-server-git 2025.1.14 | `uvx …@2025.1.14` | 34 | crashes today, as through `uvx`, so `lock` refuses it; with `--as-of 2025-01-20`, 24 packages, starts, 11 tools |
+| mcp-server-sqlite | `uvx` | 40 | crashes today, as through `uvx`, so `lock` refuses it; with `--as-of 2025-05-01`, 28 packages, starts, 6 tools |
 | github-mcp-server | `docker run ghcr.io/…` | digest | pinned |
 | mcp/fetch | `docker run` (Docker Hub) | digest | pinned |
 
 The test suite runs offline against a small local npm registry and a folder
-of hand-built wheels. It covers locking, updates, restoring, run mode, a
+of hand-built wheels. It covers locking, the start test, updates, restoring, run mode, a
 swapped package file with the same version (refused at install), and edited
 installed files (caught by `verify`). It passes on Linux, macOS and Windows
 with Python 3.9 and 3.13.
@@ -337,7 +363,7 @@ The code is plain Python with no dependencies:
 | `config.py` | reads and rewrites client configs (JSON, JSONC, TOML) |
 | `npm.py`, `pypi.py`, `docker.py` | lock and install for each kind |
 | `engine.py` | lock, verify, update, restore, run |
-| `smoke.py` | the MCP handshake used by `--test` and `test` |
+| `smoke.py` | the MCP handshake used by `lock`, `update` and `test` |
 
 ## License
 

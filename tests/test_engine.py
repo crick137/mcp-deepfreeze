@@ -7,11 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from conftest import make_wheel, needs_npm, needs_uv, write_config
+from conftest import FAKE_SERVER_JS, make_wheel, needs_npm, needs_uv, write_config
 from mcp_deepfreeze import docker as docker_mod
 from mcp_deepfreeze.cli import main
 from mcp_deepfreeze.engine import LockIndex, run_locked
-from mcp_deepfreeze.smoke import smoke_test
+from mcp_deepfreeze.smoke import crash_reason, smoke_test
 
 
 def servers(path):
@@ -155,6 +155,82 @@ def test_jsonc_config_prints_entries(registry, tmp_path, capsys):
     assert cfg.read_text() == before
 
 
+# ---------------------------------------------- the start test at lock time --
+
+BROKEN_DEP = {"index.js": ("throw new Error('list_tools was removed in 2.0');\n", 0o644)}
+
+
+def publish_broken_dep(registry):
+    """A new release of a dependency that makes the server crash at start."""
+    registry.publish("fake-dep", "1.9.0", {"main": "index.js"}, BROKEN_DEP, time="2026-12-20T00:00:00.000Z")
+
+
+@needs_npm
+def test_lock_refuses_a_server_that_crashes(registry, tmp_path, capsys):
+    publish_broken_dep(registry)
+    registry.publish("good-mcp-server", "1.0.0", {"bin": {"good-mcp-server": "server.js"}, "dependencies": {
+        "fake-dep": "1.0.0"}}, {"server.js": (FAKE_SERVER_JS, 0o755)})
+    cfg = write_config(tmp_path / "mcp.json", {
+        "bad": {"command": "npx", "args": ["-y", "fake-mcp-server@1.0.0"]},
+        "good": {"command": "npx", "args": ["-y", "good-mcp-server"]},
+    })
+    before = servers(cfg)
+    assert main(["lock", str(cfg), "-q", "-s", "bad"]) == 1
+    out = capsys.readouterr().out
+    assert "[NOT LOCKED]" in out and "list_tools was removed" in out and "--as-of" in out
+    assert servers(cfg) == before
+    assert not (tmp_path / "mcp-deepfreeze").exists()
+
+    # one bad server doesn't stop the others, but the exit code still says so
+    assert main(["lock", str(cfg), "-q"]) == 1
+    now = servers(cfg)
+    assert now["bad"] == before["bad"] and now["good"]["command"] == "node"
+    assert set(LockIndex(cfg).servers) == {"good"}
+    assert not (tmp_path / "mcp-deepfreeze" / "mcp" / "bad").exists()
+
+    # both ways out that the message names work
+    assert main(["lock", str(cfg), "-q", "-s", "bad", "--as-of", "2026-06-01"]) == 0
+    assert "started fake-node 1.0.0" in capsys.readouterr().out
+    assert main(["restore", str(cfg), "-s", "bad"]) == 0
+    assert main(["lock", str(cfg), "-q", "-s", "bad", "--no-test"]) == 0
+    assert "bad" in LockIndex(cfg).servers
+
+
+@needs_npm
+def test_update_keeps_the_working_copy_when_the_new_one_crashes(registry, tmp_path, capsys):
+    cfg = write_config(tmp_path / "mcp.json", {"fake": {"command": "npx", "args": ["-y", "fake-mcp-server"]}})
+    assert main(["lock", str(cfg), "-q"]) == 0
+    before, rec = servers(cfg)["fake"], record(cfg, "fake")
+    publish_broken_dep(registry)
+    capsys.readouterr()
+    assert main(["update", str(cfg), "--apply"]) == 1
+    out = capsys.readouterr().out
+    assert "[NOT LOCKED]" in out and "fake-dep 1.0.0 -> 1.9.0" in out
+    assert servers(cfg)["fake"] == before and record(cfg, "fake") == rec
+    assert main(["verify", str(cfg)]) == 0
+    assert smoke_test(before["command"], before["args"]).ok
+
+
+@needs_npm
+@pytest.mark.parametrize("extra", [{"env": {"KEY": "${input:key}"}}, {"envFile": "keys.env"}])
+def test_values_only_the_client_has_dont_block_a_lock(registry, tmp_path, capsys, extra):
+    publish_broken_dep(registry)
+    cfg = write_config(tmp_path / "mcp.json", {"fake": {"command": "npx", "args": ["-y", "fake-mcp-server"], **extra}})
+    assert main(["lock", str(cfg), "-q"]) == 0
+    out = capsys.readouterr().out
+    assert "[locked]" in out and "test FAILED" in out and "not confirmed" in out
+
+
+@needs_npm
+def test_a_server_that_waits_is_locked_but_not_confirmed(registry, tmp_path, capsys):
+    registry.publish("slow-mcp-server", "1.0.0", {"bin": {"slow-mcp-server": "server.js"}},
+                     {"server.js": ("#!/usr/bin/env node\nsetInterval(() => {}, 1000);\n", 0o755)})
+    cfg = write_config(tmp_path / "mcp.json", {"slow": {"command": "npx", "args": ["-y", "slow-mcp-server"]}})
+    assert main(["lock", str(cfg), "-q", "--timeout", "2"]) == 0
+    out = capsys.readouterr().out
+    assert "[locked]" in out and "no answer within 2 seconds" in out and "not confirmed" in out
+
+
 # ----------------------------------------------------------------- Python --
 
 def uvx_entry(folder):
@@ -274,6 +350,15 @@ def test_status_and_skips(tmp_path, capsys):
     assert main(["status", str(cfg), "--json"]) == 0
     rows = json.loads(capsys.readouterr().out)
     assert [r["state"] for r in rows] == ["floating", "local", "remote"]
+
+
+def test_crash_reason_finds_the_error_line():
+    node = ["/x/index.js:1\n", "throw new Error('gone');\n", "^\n", "\n", "Error [ERR_X]: gone\n",
+            "    at Module._compile (node:internal)\n", "\n", "Node.js v22.24.0\n"]
+    assert crash_reason(node) == "Error [ERR_X]: gone"
+    python = ["Traceback (most recent call last):\n", "  File \"s.py\", line 1\n", "AttributeError: no list_tools\n"]
+    assert crash_reason(python) == "AttributeError: no list_tools"
+    assert crash_reason(["please set A_TOKEN\n"]) == "please set A_TOKEN"
 
 
 def test_smoke_test_reports_failure(tmp_path):

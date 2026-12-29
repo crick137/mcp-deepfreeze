@@ -17,7 +17,7 @@ from .engine import (MODES, LockIndex, Options, Outcome, gc, lock_server, restor
 from .smoke import smoke_test
 from .util import FreezeError, IS_WINDOWS
 
-MARK = {"locked": "[locked]", "would-lock": "[would lock]", "unchanged": "[unchanged]", "skipped": "[skipped]",
+MARK = {"locked": "[locked]", "not-locked": "[NOT LOCKED]", "would-lock": "[would lock]", "unchanged": "[unchanged]", "skipped": "[skipped]",
         "error": "[ERROR]", "ok": "[ok]", "problem": "[PROBLEM]", "would-update": "[update available]",
         "restored": "[restored]", "pinned": "[pinned]"}
 
@@ -32,8 +32,8 @@ def _err(msg: str) -> None:
 
 def _print_outcome(o: Outcome) -> None:
     _say(f"{MARK.get(o.status, o.status):<18} {o.name}: {o.message}")
-    for d in o.details:
-        _say(f"{'':<20} {d}")
+    if o.smoke is None or o.smoke.ok:
+        _print_details(o)
     if o.smoke is not None:
         s = o.smoke
         if s.ok:
@@ -42,6 +42,12 @@ def _print_outcome(o: Outcome) -> None:
                  + (f" ({tools})" if tools else ""))
         else:
             _say(f"{'':<20} test FAILED: {s.error}")
+            _print_details(o)  # what to do about it reads best after the reason
+
+
+def _print_details(o: Outcome) -> None:
+    for d in o.details:
+        _say(f"{'':<20} {d}")
 
 
 def _load(args) -> tuple:
@@ -62,7 +68,8 @@ def _names(cfg: ClientConfig, wanted: Optional[List[str]]) -> List[str]:
 
 
 def _save(cfg: ClientConfig, index: LockIndex, changed: bool, backup: bool = True) -> int:
-    index.save()
+    if index.servers or index.path.is_file():
+        index.save()
     if not changed:
         return 0
     if not cfg.can_write():
@@ -96,7 +103,7 @@ def cmd_lock(args) -> int:
         except FreezeError as e:
             o = Outcome(name, "error", str(e).splitlines()[0], str(e).splitlines()[1:6])
         _print_outcome(o)
-        failed |= o.status == "error" or (o.smoke is not None and not o.smoke.ok)
+        failed |= o.status in ("error", "not-locked")
         changed |= o.status == "locked"
     if args.dry_run:
         return 1 if failed else 0
@@ -178,7 +185,7 @@ def cmd_update(args) -> int:
             o = Outcome(name, "error", str(e).splitlines()[0], str(e).splitlines()[1:6])
         _print_outcome(o)
         changed |= o.status == "locked"
-        failed |= o.status == "error" or (o.smoke is not None and not o.smoke.ok)
+        failed |= o.status in ("error", "not-locked")
     if not args.apply:
         if not index.servers:
             _say("Nothing is frozen in this config yet.")
@@ -286,8 +293,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--as-of", metavar="DATE",
                     help="lock the tree as it was on this date, e.g. to revive an old pin that newer dependencies broke")
     sp.add_argument("--allow-scripts", action="store_true", help="let npm install scripts run (off by default)")
-    sp.add_argument("--test", action="store_true", help="start each frozen server once and list its tools")
-    sp.add_argument("--timeout", type=float, default=60.0, help="seconds to wait in --test (default 60)")
+    sp.add_argument("--test", action=argparse.BooleanOptionalAction, default=True,
+                    help="start each locked copy once and list its tools; one that doesn't start is not locked. "
+                         "On by default; --no-test locks without starting anything")
+    sp.add_argument("--timeout", type=float, default=60.0, help="seconds to wait for a server to answer (default 60)")
     sp.add_argument("--dry-run", action="store_true", help="resolve and report, change nothing")
     sp.add_argument("--no-backup", action="store_true", help="don't keep a copy of the config before changing it")
     sp.add_argument("-q", "--quiet", action="store_true")
@@ -304,7 +313,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--apply", action="store_true")
     sp.add_argument("--cooldown", metavar="AGE", help="override the cooldown saved in the lock")
     sp.add_argument("--as-of", metavar="DATE", help="resolve as of this date instead of now")
-    sp.add_argument("--test", action="store_true", help="start each updated server once")
+    sp.add_argument("--test", action=argparse.BooleanOptionalAction, default=True,
+                    help="with --apply, start each updated copy once and keep the old one if it doesn't start. "
+                         "On by default; --no-test skips it")
     sp.add_argument("--timeout", type=float, default=60.0)
     sp.set_defaults(func=cmd_update)
 

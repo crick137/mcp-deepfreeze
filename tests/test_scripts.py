@@ -56,10 +56,17 @@ def servers(cfg):
 
 def test_scripts_off_by_default_and_named(native, tmp_path, capsys):
     cfg = write_config(tmp_path / "mcp.json", {"n": entry()})
-    assert main(["lock", str(cfg)]) == 0
+    before = cfg.read_text()
+    assert main(["lock", str(cfg)]) == 1
+    out = capsys.readouterr().out
+    assert "[NOT LOCKED]" in out and "native.bin is missing" in out
+    assert "install scripts that were skipped (fake-native), add --allow-scripts" in out
+    assert cfg.read_text() == before
+
+    assert main(["lock", str(cfg), "--no-test"]) == 0
     out = capsys.readouterr().out
     assert "install scripts were skipped for: fake-native" in out
-    assert "--allow-scripts" in out and "--test" in out
+    assert "--allow-scripts" in out and "--no-test" in out
     r = rec(cfg)
     assert r["allow_scripts"] is False and "script_outputs" not in r
     e = servers(cfg)["n"]
@@ -69,9 +76,9 @@ def test_scripts_off_by_default_and_named(native, tmp_path, capsys):
 def test_allow_scripts_on_a_frozen_server_runs_them(native, tmp_path, capsys):
     """Turning scripts on later installs again with them, instead of reusing the copy without them."""
     cfg = write_config(tmp_path / "mcp.json", {"n": entry()})
-    assert main(["lock", str(cfg), "-q"]) == 0
+    assert main(["lock", str(cfg), "-q", "--no-test"]) == 0
     capsys.readouterr()
-    assert main(["lock", str(cfg), "--allow-scripts", "--test"]) == 0
+    assert main(["lock", str(cfg), "--allow-scripts"]) == 0
     out = capsys.readouterr().out
     assert "install scripts turned on" in out
     assert "started fake-node native-1" in out

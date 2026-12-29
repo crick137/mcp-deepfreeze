@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -217,7 +218,7 @@ def entry_command(kind: str, spec: LaunchSpec, target: Path, lock_files: Dict[st
 @dataclass
 class Outcome:
     name: str
-    status: str  # locked, unchanged, skipped, error, ok, problem, would-lock
+    status: str  # locked, not-locked, unchanged, skipped, error, ok, problem, would-lock
     message: str = ""
     details: List[str] = field(default_factory=list)
     smoke: Optional[SmokeResult] = None
@@ -235,7 +236,7 @@ class Options:
     mode: str = "direct"
     cooldown: Optional[str] = None
     allow_scripts: bool = False
-    test: bool = False
+    test: bool = True
     test_timeout: float = 60.0
     dry_run: bool = False
     portable: bool = False
@@ -374,6 +375,31 @@ def _lock_frozen(cfg: ClientConfig, index: LockIndex, entry: ServerEntry, old: d
     return Outcome(name, "pinned", f"pinned what its install scripts wrote on {plat}", _script_notes(got)[:1])
 
 
+def _client_fills_in(entry: ServerEntry) -> str:
+    """What in this entry only the MCP client can supply, or "" if the config has it all.
+
+    VS Code, Cursor and Claude Code expand ${input:key}, ${workspaceFolder} or
+    ${VAR} themselves, and some read keys from an envFile. The start test sees
+    none of that, so it can't tell whether such a server really fails.
+    """
+    for text in [*entry.args, *(entry.env or {}).values()]:
+        m = re.search(r"\$\{[^}]+\}", str(text))
+        if m:
+            return m.group(0)
+    return "envFile" if (entry.raw or {}).get("envFile") else ""
+
+
+def _start_hints(name: str, skipped_scripts: List[str]) -> List[str]:
+    hints = []
+    if skipped_scripts:
+        hints.append("- if it needs the install scripts that were skipped (" + ", ".join(skipped_scripts)
+                     + "), add --allow-scripts")
+    hints.append("- if a newer dependency broke it, add --as-of with a date when it worked")
+    hints.append(f"- if it needs a key or folder that isn't in this config, add -s {name} --no-test "
+                 "to lock it unchecked")
+    return hints
+
+
 def lock_server(cfg: ClientConfig, index: LockIndex, entry: ServerEntry, opts: Options,
                 files: Optional[Dict[str, bytes]] = None) -> Outcome:
     spec = parse(entry.command, entry.args, entry.raw)
@@ -425,15 +451,37 @@ def lock_server(cfg: ClientConfig, index: LockIndex, entry: ServerEntry, opts: O
     sdir = index.server_dir(entry.name)
     # what the scripts wrote is pinned per lock: keep earlier platforms only for the same lock
     pinned = (old or {}).get("script_outputs") if (old or {}).get("lock_sha256") == lsha else None
-    _write_lock_files(sdir, files)
-    target, tsha, got = ensure_installed(kind, sdir, lsha, spec, opts.allow_scripts, log, pinned)
+    # install from a temporary copy of the lock: the real lock and the config
+    # only change once the new copy is installed and has started
+    with tempfile.TemporaryDirectory(prefix="deepfreeze-") as tmp:
+        staged = Path(tmp) / "lock"
+        _write_lock_files(staged, files)
+        target, tsha, got = ensure_installed(kind, staged, lsha, spec, opts.allow_scripts, log, pinned)
     command, prefix, prog = entry_command(kind, spec, target, files, entry.command)
+    server_args = list(spec.args)
     details = []
     scripts = npm.install_scripts(files) if kind == NPM else []
+    smoke = None
+    if opts.test:
+        log(f"{entry.name}: starting it once to check that it works")
+        smoke = smoke_test(command, prefix + server_args, entry.env, opts.test_timeout)
+        if not smoke.ok:
+            outside = _client_fills_in(entry)
+            if smoke.timed_out:
+                details.append("locked, but not confirmed: it was still running without an answer. It may be "
+                               "waiting for a sign-in; --timeout gives it longer")
+            elif outside:
+                details.append(f"locked, but not confirmed: it uses {outside}, which only your MCP client "
+                               "fills in, so check it there")
+            else:
+                return Outcome(entry.name, "not-locked", "the locked copy doesn't start, so the config and "
+                               "lock were left as they were", _start_hints(
+                                   entry.name, [] if opts.allow_scripts else scripts), smoke)
+    _write_lock_files(sdir, files)
     if scripts and not opts.allow_scripts:
         details.append("install scripts were skipped for: " + ", ".join(scripts) + ". If the server needs "
                        "them (a native module or a downloaded binary), lock again with --allow-scripts"
-                       + ("" if opts.test else "; --test shows whether it starts without them"))
+                       + ("" if opts.test else "; without --no-test, lock checks whether it starts without them"))
     rec.update({
         "package": root, "version": version, "program": prog,
         "lock_files": sorted(files), "lock_sha256": lsha, "packages": len(pkgs),
@@ -444,7 +492,6 @@ def lock_server(cfg: ClientConfig, index: LockIndex, entry: ServerEntry, opts: O
     if got is not None:
         rec["script_outputs"] = _with_platform(pinned, got)
         details.extend(_script_notes(got))
-    server_args = list(spec.args)
     if opts.mode == "run":
         rcmd, rargs = _run_mode_command(index, entry.name, opts.portable)
         new_command, new_args = rcmd, rargs + server_args
@@ -458,10 +505,7 @@ def lock_server(cfg: ClientConfig, index: LockIndex, entry: ServerEntry, opts: O
     rec["frozen"] = {"command": new_command, "prefix": new_args[: len(new_args) - len(server_args)]}
     index.servers[entry.name] = rec
     cfg.set_launch(entry.name, new_command, new_args)
-    out = Outcome(entry.name, "locked", summary, details)
-    if opts.test:
-        out.smoke = smoke_test(command, prefix + server_args, entry.env, opts.test_timeout)
-    return out
+    return Outcome(entry.name, "locked", summary, details, smoke)
 
 
 # ---------------------------------------------------------------- verify --
