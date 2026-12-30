@@ -23,7 +23,7 @@ import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple, Union
 
 from .util import FreezeError, IS_WINDOWS
 
@@ -208,8 +208,10 @@ class ClientConfig:
         return bak
 
 
-def _detect_indent(text: str) -> int:
+def _detect_indent(text: str) -> Union[int, str]:
     for line in text.splitlines()[1:]:
+        if line.startswith("\t") and line.strip():
+            return "\t"
         stripped = line.lstrip(" ")
         if stripped and len(stripped) != len(line):
             return len(line) - len(stripped)

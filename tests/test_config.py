@@ -111,3 +111,15 @@ def test_toml_set_launch_adds_missing_keys():
     assert 'command = "x"' in out and 'args = ["y"]' in out
     with pytest.raises(FreezeError):
         toml_set_launch("[other]\n", "a", "x", [])
+
+
+def test_mcpservers_roundtrip_keeps_tabs(tmp_path):
+    path = tmp_path / "mcp.json"
+    data = {"mcpServers": {"demo": {"command": "old", "args": []}}}
+    path.write_text(json.dumps(data, indent="\t") + "\n")
+    cfg = ClientConfig(path)
+    cfg.set_launch("demo", "node", ["app.js"])
+    cfg.save()
+
+    data["mcpServers"]["demo"].update(command="node", args=["app.js"])
+    assert path.read_text() == json.dumps(data, indent="\t") + "\n"
